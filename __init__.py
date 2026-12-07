@@ -12,6 +12,12 @@ All route targets must live on the SAME provider/gateway as the original
 model: the middleware only rewrites request["model"], it never rebuilds the
 client (base_url / api_key come from the agent's client lifecycle).
 
+Optional direct-answer intercept (接法B, off by default): when explicitly
+enabled via router.json and the user message matches a configured prefix,
+judgment-style turns (grading/filtering/yes-no) are answered by Jev directly
+and returned as a synthetic chat.completion — no next_call, no main-model
+cost. Conversational turns keep flowing through the tier router below.
+
 Jev is a decision model, not an LLM: the request body must be
 {model, state, questions}; questions use the choice(tier) + noul(risky)
 primitives; the response is read from answers.*.
@@ -39,6 +45,7 @@ import os
 import threading
 import time
 import urllib.request
+from types import SimpleNamespace
 
 HERMES_HOME = os.environ.get("HERMES_HOME") or os.path.join(
     os.path.expanduser("~"), ".hermes")
@@ -66,6 +73,20 @@ DEFAULTS = {
     # Privacy: prompt_head (first 80 chars of the user message) is logged for
     # debugging. Set false to log decisions without any user content.
     "log_prompt_head": True,
+    # Optional direct-answer intercept (接法B). Off by default: only trips when
+    # the stripped user message starts with one of trigger_prefixes — empty
+    # list means never. Placeholder question/options must be overridden in
+    # <HERMES_HOME>/jev/router.json before enabling. Type is one of
+    # noul (yes/no), choice, score. Uses the same Jev endpoint/model as routing.
+    "direct_answer": {
+        "enabled": False,
+        "question": "判断这条用户消息的结论",
+        "type": "noul",
+        "options": ["成立", "不成立"],
+        "max_prompt_chars": 4000,
+        "min_confidence": 0.6,
+        "trigger_prefixes": [],
+    },
 }
 
 TIER_QUESTION = {
@@ -112,6 +133,8 @@ def _load_router_cfg() -> dict:
         for k, v in user.items():
             if k == "routes" and isinstance(v, dict):
                 cfg["routes"] = {**DEFAULTS["routes"], **v}
+            elif k == "direct_answer" and isinstance(v, dict):
+                cfg["direct_answer"] = {**DEFAULTS["direct_answer"], **v}
             else:
                 cfg[k] = v
     except Exception:
@@ -160,11 +183,19 @@ def _latest_user_text(messages) -> str:
     return ""
 
 
-def _decide(cfg: dict, key: str, prompt: str) -> dict:
+def _decide(cfg: dict, key: str, prompt: str, questions: dict | None = None) -> dict:
+    """POST one Jev decision batch and return the raw JSON (fail-open on error).
+
+    ``questions`` defaults to the tier+risk pair used by the router; the
+    direct-answer intercept reuses the same safe HTTP facility with a single
+    question dict ({"q": {...}}).
+    """
+    if questions is None:
+        questions = {"tier": TIER_QUESTION, "risky": RISK_QUESTION}
     body = json.dumps({
         "model": cfg["decision_model"],
         "state": "用户消息：\n" + prompt,
-        "questions": {"tier": TIER_QUESTION, "risky": RISK_QUESTION},
+        "questions": questions,
     }).encode("utf-8")
     req = urllib.request.Request(
         cfg["decision_url"], data=body,
@@ -225,6 +256,203 @@ def _extract_decision(raw: dict) -> tuple[str | None, float, float]:
     return tier, conf, risk
 
 
+def _finite_float(value, label: str = "value") -> float:
+    """Coerce a decision value to a finite float; raise on missing/bad/NaN."""
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} not numeric: {value!r}")
+    if not math.isfinite(num):
+        raise ValueError(f"{label} non-finite: {value!r}")
+    return num
+
+
+def _direct_triggered(user_text: str, da_cfg: dict) -> bool:
+    prefixes = da_cfg.get("trigger_prefixes") or []
+    stripped = user_text.strip()
+    return any(isinstance(prefix, str) and prefix != "" and stripped.startswith(prefix)
+               for prefix in prefixes)
+
+
+def _direct_question(da_cfg: dict) -> dict:
+    qtype = da_cfg.get("type")
+    question = str(da_cfg.get("question") or "")
+    options = da_cfg.get("options") or []
+    if isinstance(options, str):
+        options = [o.strip() for o in options.split(",") if o.strip()]
+    if qtype not in ("noul", "choice", "score"):
+        raise ValueError(f"unknown direct_answer type {qtype!r}")
+    q: dict = {"type": qtype, "instructions": question}
+    if qtype == "noul":
+        # noul criteria is optional; {"true","false"} is the legal form.
+        if len(options) >= 2:
+            q["criteria"] = {"true": str(options[0]), "false": str(options[1])}
+        elif options:
+            raise ValueError("noul options need two labels")
+    elif qtype == "choice":
+        if len(options) < 2:
+            raise ValueError("choice needs at least two options")
+        q["criteria"] = {str(o): str(o) for o in options}
+    else:  # score
+        if len(options) < 2:
+            raise ValueError("score needs a level list")
+        q["criteria"] = [str(o) for o in options]
+    return q
+
+
+def _max_probability(probs) -> float | None:
+    if not isinstance(probs, dict) or not probs:
+        return None
+    values = [_finite_float(v, "probability") for v in probs.values()]
+    return max(values)
+
+
+def _extract_direct_answer(raw, qtype: str, min_confidence: float) -> dict:
+    """Parse Jev's answers.q for the direct-answer intercept (raise = fail-open)."""
+    answers = raw.get("answers") if isinstance(raw, dict) else None
+    if not isinstance(answers, dict):
+        raise ValueError("answers missing")
+    ans = answers.get("q")
+    if not isinstance(ans, dict):
+        raise ValueError("answers.q missing")
+
+    res: dict = {"type": qtype, "probability": None}
+    confidence: float | None = None
+
+    if qtype == "noul":
+        prob = _finite_float(ans.get("noul"), "noul")
+        res["probability"] = prob
+        res["verdict"] = prob >= 0.5
+        if ans.get("confidence") is not None:
+            confidence = _finite_float(ans["confidence"], "confidence")
+        else:
+            confidence = max(prob, 1.0 - prob)
+    elif qtype == "choice":
+        choice = ans.get("choice")
+        probabilities = ans.get("probabilities") or {}
+        if not isinstance(probabilities, dict):
+            raise ValueError("probabilities not a dict")
+        probs = {k: _finite_float(v, f"probability[{k}]") for k, v in probabilities.items()}
+        if choice is None:
+            choice = max(probs, key=lambda k: probs[k]) if probs else None
+        if not isinstance(choice, (str, int)):
+            raise ValueError("choice invalid")
+        res["choice"] = choice
+        res["probabilities"] = probs
+        if ans.get("confidence") is not None:
+            confidence = _finite_float(ans["confidence"], "confidence")
+        elif choice in probs:
+            confidence = probs[choice]
+        else:
+            confidence = max(probs.values()) if probs else None
+        res["probability"] = confidence
+    else:  # score
+        score = ans.get("score")
+        if score is None:
+            raise ValueError("score missing")
+        score_num = _finite_float(score, "score")
+        legend = ans.get("legend") or {}
+        if not isinstance(legend, dict):
+            legend = {}
+        label = legend.get(str(int(round(score_num))))
+        res["score"] = score_num
+        res["label"] = label
+        res["legend"] = legend
+        if ans.get("confidence") is not None:
+            confidence = _finite_float(ans["confidence"], "confidence")
+        else:
+            confidence = _max_probability(ans.get("probabilities"))
+        res["probability"] = confidence
+
+    if confidence is not None and confidence < min_confidence:
+        raise ValueError(f"low confidence {confidence}")
+    return res
+
+
+def _format_probability(prob) -> str:
+    if prob is None:
+        return "None"
+    try:
+        num = float(prob)
+    except (TypeError, ValueError):
+        return str(prob)
+    return f"{num:.4f}" if math.isfinite(num) else str(num)
+
+
+def _format_direct_answer(res: dict, decision_model: str, cost) -> str:
+    cost_s = f"${cost:.7f}" if isinstance(cost, (int, float)) else "n/a"
+    meta = f"backend=jev model={decision_model} cost={cost_s}"
+    if res["type"] == "noul":
+        verdict = "成立" if res["verdict"] else "不成立"
+        return f"判断结论: {verdict}  p={_format_probability(res['probability'])}\n{meta}"
+    if res["type"] == "choice":
+        return f"choice: {res['choice']}  p={_format_probability(res['probability'])}\n{meta}"
+    label = res.get("label")
+    label_s = f" ({label})" if label is not None else ""
+    return f"score: {res['score']}{label_s}  p={_format_probability(res['probability'])}\n{meta}"
+
+
+def _make_synthetic_response(content: str, decision_model: str):
+    """OpenAI chat.completion-shaped object (host reads attribute-style fields)."""
+    message = SimpleNamespace(content=content, tool_calls=None, refusal=None, reasoning=None)
+    choice = SimpleNamespace(message=message, finish_reason="stop")
+    return SimpleNamespace(
+        id=f"jev-direct-{int(time.time() * 1000)}",
+        object="chat.completion",
+        created=int(time.time()),
+        model=decision_model,
+        choices=[choice],
+        usage=None,
+    )
+
+
+def _try_direct_answer(cfg: dict, da_cfg: dict, key: str, user_text: str,
+                       session_id=None, turn_id=None):
+    """Attempt the direct-answer intercept; return a synthetic response or None."""
+    t0 = time.time()
+    try:
+        max_chars = int(da_cfg.get("max_prompt_chars", 4000))
+    except (TypeError, ValueError):
+        max_chars = 4000
+    da_prompt = user_text[:max_chars]
+    try:
+        q = _direct_question(da_cfg)
+        raw = _decide(cfg, key, da_prompt, {"q": q})
+        res = _extract_direct_answer(raw, q["type"],
+                                     float(da_cfg.get("min_confidence", 0.6)))
+        raw_usage = raw.get("usage") or {}
+        raw_cost = raw_usage.get("cost") if isinstance(raw_usage, dict) else None
+        try:
+            cost = float(raw_cost) if raw_cost is not None else None
+        except (TypeError, ValueError):
+            cost = None
+        latency = round(time.time() - t0, 2)
+        decision_model = cfg["decision_model"]
+        content = _format_direct_answer(res, decision_model, cost)
+
+        entry = {"event": "direct_answer", "type": res["type"],
+                 "question": q.get("instructions"), "latency": latency, "cost": cost,
+                 "model": decision_model, "session": session_id, "turn": turn_id}
+        if res["type"] == "noul":
+            entry["verdict"] = res["verdict"]
+        elif res["type"] == "choice":
+            entry["choice"] = res["choice"]
+        else:
+            entry["score"] = res["score"]
+            entry["label"] = res["label"]
+        entry["probability"] = res["probability"]
+        if cfg.get("log_prompt_head", True):
+            entry["prompt_head"] = da_prompt[:80]
+        _log(entry)
+        return _make_synthetic_response(content, decision_model)
+    except Exception as ex:
+        _log({"event": "direct_answer_fail_open",
+              "reason": f"{type(ex).__name__}: {str(ex)[:150]}",
+              "latency": round(time.time() - t0, 2),
+              "session": session_id, "turn": turn_id})
+        return None
+
+
 def middleware(*, request, next_call, original_request=None, model=None,
                provider=None, base_url=None, api_call_count=None,
                session_id=None, turn_id=None, **kwargs):
@@ -245,9 +473,8 @@ def middleware(*, request, next_call, original_request=None, model=None,
         if not isinstance(request, dict):
             return _once(request)
 
-        prompt = _latest_user_text(request.get("messages"))
-        prompt = prompt[: int(cfg["prompt_char_limit"])]
-        if not prompt.strip():
+        user_text = _latest_user_text(request.get("messages"))
+        if not user_text.strip():
             return _once(request)
 
         key = _load_key()
@@ -256,6 +483,22 @@ def middleware(*, request, next_call, original_request=None, model=None,
             return _once(request)
 
         original_model = request.get("model") or model
+
+        # Optional direct-answer intercept (接法B). Explicit, conservative
+        # trigger: configured prefixes only; no fuzzy semantic matching, so a
+        # normal conversation is never hijacked. Terminal on success; every
+        # failure falls through to the tier router below.
+        da_cfg = cfg.get("direct_answer")
+        if (isinstance(da_cfg, dict) and da_cfg.get("enabled")
+                and _direct_triggered(user_text, da_cfg)):
+            direct = _try_direct_answer(cfg, da_cfg, key, user_text,
+                                         session_id=session_id, turn_id=turn_id)
+            if direct is not None:
+                return direct
+
+        prompt = user_text[: int(cfg["prompt_char_limit"])]
+        if not prompt.strip():
+            return _once(request)
         # BH-004: retries of the first call share api_call_count==1 (the host
         # increments per iteration, not per attempt). Reuse the cached decision
         # for this (session, turn) instead of paying for a fresh Jev call.
