@@ -189,19 +189,35 @@ def call_clef(state: str, question: str, qtype: str, options, timeout: int = 30)
 
 
 # ─────────────────────────── 归一化 ───────────────────────────
+def _coerce_probability(value):
+    """Numeric answer values arrive as JSON numbers, but a malformed backend may
+    hand back "0.7"/"nan". Coerce losslessly; leave non-numeric values alone
+    so downstream formatting stays safe instead of raising."""
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return value
+
+
 def normalize(qtype: str, answer: dict, threshold: float = 0.5) -> dict:
     if qtype == "noul":
-        p = answer.get("noul")
+        p = _coerce_probability(answer.get("noul"))
         return {"type": "noul", "probability": p,
-                "verdict": (p is not None and p >= threshold)}
+                "verdict": (isinstance(p, (int, float)) and p >= threshold)}
     if qtype == "choice":
         probs = answer.get("probabilities") or {}
         if not isinstance(probs, dict):
             probs = {}
+        probs = {k: _coerce_probability(v) for k, v in probs.items()}
         # 边界: best 可能是空串或 0——不能再用 `or` 判空（0/"" 会误回退）。
         best = answer.get("choice")
         if best is None or best == "":
-            best = max(probs, key=lambda k: probs[k]) if probs else None
+            try:
+                best = max(probs, key=lambda k: probs[k]) if probs else None
+            except TypeError:
+                best = None
         probability = probs.get(best) if best is not None else None
         return {"type": "choice", "choice": best,
                 "probability": probability, "probabilities": probs}
@@ -255,10 +271,13 @@ def decide(state, question, qtype="noul", options=None, backend="auto",
 
 
 def _fmt_prob(p) -> str:
-    """p 可能为 None/NaN：格式化不能崩（quiet/json/普通三路共用防护）。"""
+    """p 可能为 None/NaN/非数值：格式化不能崩（quiet/json/普通三路共用防护）。"""
     if p is None:
         return "None"
-    return f"{p:.3f}"
+    try:
+        return f"{p:.3f}"
+    except (TypeError, ValueError):
+        return str(p)
 
 
 def main() -> int:
@@ -278,7 +297,11 @@ def main() -> int:
 
     state = a.text
     if a.state_file:
-        state = Path(a.state_file).read_text(encoding="utf-8", errors="ignore")
+        try:
+            state = Path(a.state_file).read_text(encoding="utf-8", errors="ignore")
+        except OSError as e:
+            print(f"✗ 无法读取 --state-file: {e}", file=sys.stderr)
+            return 1
     if not state:
         print("✗ 需要 --text 或 --state-file", file=sys.stderr)
         return 1

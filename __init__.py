@@ -113,6 +113,10 @@ _decision_lock = threading.Lock()
 # NOT per retry attempt, so retries of the first call would re-decide. Cache
 # the decision per (session, turn) so every retry reuses the same routing.
 _decision_cache: dict = {}
+_direct_cache: dict = {}
+# Sentinel marking a direct-answer attempt that already failed for a
+# (session, turn) key: later retries reuse the failure instead of re-billing Jev.
+_DIRECT_FAILED = object()
 _CACHE_MAX = 256
 
 
@@ -483,26 +487,46 @@ def middleware(*, request, next_call, original_request=None, model=None,
             return _once(request)
 
         original_model = request.get("model") or model
+        # BH-004: retries of the first call share api_call_count==1 (the host
+        # increments per iteration, not per attempt). Cache decisions per
+        # (session, turn, model) so retries never re-bill Jev. The same rule
+        # now applies to the direct-answer intercept (its own cache below).
+        cache_key = (str(session_id), str(turn_id), str(original_model))
+        api_mode = kwargs.get("api_mode")
 
         # Optional direct-answer intercept (接法B). Explicit, conservative
         # trigger: configured prefixes only; no fuzzy semantic matching, so a
         # normal conversation is never hijacked. Terminal on success; every
         # failure falls through to the tier router below.
+        #
+        # The synthetic response is OpenAI chat.completion-shaped; non
+        # chat_completions transports (anthropic_messages / bedrock / codex
+        # responses) read a different response object, so the intercept is only
+        # offered for the OpenAI-compatible api_mode (None = unknown host).
         da_cfg = cfg.get("direct_answer")
         if (isinstance(da_cfg, dict) and da_cfg.get("enabled")
+                and api_mode in (None, "chat_completions")
                 and _direct_triggered(user_text, da_cfg)):
-            direct = _try_direct_answer(cfg, da_cfg, key, user_text,
-                                         session_id=session_id, turn_id=turn_id)
+            direct_key = ("direct", str(session_id), str(turn_id), str(original_model))
+            with _decision_lock:
+                cached_direct = _direct_cache.get(direct_key)
+            if cached_direct is _DIRECT_FAILED:
+                direct = None
+            elif cached_direct is not None:
+                direct = cached_direct
+            else:
+                direct = _try_direct_answer(cfg, da_cfg, key, user_text,
+                                             session_id=session_id, turn_id=turn_id)
+                with _decision_lock:
+                    if len(_direct_cache) >= _CACHE_MAX:
+                        _direct_cache.clear()
+                    _direct_cache[direct_key] = direct if direct is not None else _DIRECT_FAILED
             if direct is not None:
                 return direct
 
         prompt = user_text[: int(cfg["prompt_char_limit"])]
         if not prompt.strip():
             return _once(request)
-        # BH-004: retries of the first call share api_call_count==1 (the host
-        # increments per iteration, not per attempt). Reuse the cached decision
-        # for this (session, turn) instead of paying for a fresh Jev call.
-        cache_key = (str(session_id), str(turn_id), str(original_model))
         with _decision_lock:
             cached = _decision_cache.get(cache_key)
         if cached is not None:

@@ -62,6 +62,8 @@ def clear_log():
     open(LOG, "w").close()
     with jev._decision_lock:
         jev._decision_cache.clear()
+        if hasattr(jev, "_direct_cache"):
+            jev._direct_cache.clear()
 
 
 def write_router(cfg):
@@ -412,6 +414,46 @@ rows = read_log()
 check("direct_answer NaN probability fail-open", calls["n"] == 1
       and any(r.get("event") == "direct_answer_fail_open" for r in rows),
       f"calls={calls['n']}")
+
+# ---- direct_answer: retries of the first call reuse ONE intercept decision ----
+enabled_direct_answer()
+clear_log()
+da_calls = {"direct": 0, "tier": 0}
+def seq_decide(cfg, key, prompt, questions=None):
+    if isinstance(questions, dict) and set(questions) == {"q"}:
+        da_calls["direct"] += 1
+        raise TimeoutError("transient direct")
+    da_calls["tier"] += 1
+    return {"answers": {"tier": {"choice": "simple", "confidence": 0.9},
+                        "risky": {"noul": 0.1}}, "usage": {"cost": 0.00003}}
+jev._decide = seq_decide
+seen = {}
+for _ in range(2):
+    run_chain(req("/judge retry"), lambda p: seen.update(p) or "ok",
+              session_id="s-retry-da", turn_id="t-retry-da", api_call_count=1)
+rows = read_log()
+check("direct_answer retry reuses one decision",
+      da_calls == {"direct": 1, "tier": 1} and seen.get("model") == CHEAP
+      and rows[-1].get("event") == "decision" and rows[-1].get("retry_reuse") is True
+      and sum(1 for r in rows if r.get("event") == "direct_answer_fail_open") == 1,
+      f"jevcalls={da_calls} model={seen.get('model')} last={rows[-1].get('event')}/{rows[-1].get('retry_reuse')}")
+
+# ---- direct_answer: non-chat_completions api_mode never intercepts ----
+enabled_direct_answer()
+clear_log()
+jev._decide = lambda cfg, key, prompt, questions=None: {
+    "answers": {"tier": {"choice": "simple", "confidence": 0.9},
+                "risky": {"noul": 0.1}}, "usage": {"cost": 0.00003}}
+calls = {"n": 0}
+seen = {}
+run_chain(req("/judge anthropic"), lambda p: calls.update(n=calls["n"] + 1) or seen.update(p) or "ok",
+          api_mode="anthropic_messages")
+rows = read_log()
+check("direct_answer skips non-chat_completions api_mode",
+      calls["n"] == 1 and seen.get("model") == CHEAP
+      and not any(r.get("event") == "direct_answer" for r in rows)
+      and rows[-1].get("event") == "decision",
+      f"calls={calls['n']} model={seen.get('model')} event={rows[-1].get('event') if rows else None}")
 
 # ---- direct_answer: empty trigger_prefixes never trip ----
 enabled_direct_answer(trigger_prefixes=[])
