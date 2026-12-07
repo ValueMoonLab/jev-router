@@ -1,0 +1,135 @@
+# jev-router
+
+**Jev decision-routing middleware for [Hermes Agent](https://github.com/NousResearch/hermes-agent).**
+
+Before the first main-model call of each turn, a tiny decision model
+(OpenRouter `~typesafe/jev-latest`) classifies the user request into
+`simple / medium / hard` and assesses risk. The middleware then rewrites
+`request["model"]` to a cheaper model when it is safe to do so — same
+provider, same client, zero changes to Hermes core.
+
+```
+user turn ──► Jev decision (~2s, ~$0.00003)
+              ├─ simple + low risk ──► cheap fast model
+              ├─ medium + low risk ──► mid-tier model
+              ├─ hard / risky / low confidence ──► flagship (unchanged)
+              └─ timeout / error / no key ──► flagship (fail-open)
+```
+
+## Measured results (author's deployment, 2026-12-06/07)
+
+57 real-traffic events / 52 decisions logged (gateway + CLI + cron turns), flagship `qwen4-max`:
+
+| metric | value |
+|---|---|
+| turns downgraded to a cheaper model | **25 / 52 (48%)** — 22× flash, 3× mid |
+| turns kept on flagship (hard/risky/low-confidence) | 27 |
+| fail-open events (router never blocked a turn) | 4 |
+| decision latency | mean 1.98s, median 1.89s, max 5.07s |
+| decision cost | mean **$0.000028**, total $0.0014 for 52 decisions |
+
+Decision overhead is ~3 hundredths of a cent per turn; a single downgraded
+turn on a typical flagship-vs-flash price spread saves orders of magnitude
+more than that. Verify the wire-level effect with `response.model` in your
+provider logs — Hermes' local usage accounting records the *configured*
+model, not the routed one.
+
+## Design & safety
+
+- **One decision per turn**: only fires when `api_call_count == 1`. Tool-loop
+  iterations pass through untouched. Retries of the first call reuse the
+  cached decision (one Jev call per turn even across provider retries).
+- **Fail-open everywhere**: decision timeout (8s default, enforced as a
+  TOTAL deadline — a slow-drip response cannot stretch it), HTTP error,
+  malformed response, missing key, or any internal exception → the original
+  request proceeds unchanged. Exceptions raised by the downstream provider
+  call propagate untouched, so the host's error classification and retry
+  logic keep working. The router can never block your agent.
+- **Risk gate**: `risky ≥ 0.5` (irreversible ops, production config, real
+  money) or `tier confidence < 0.3` → keep the flagship model. Non-finite
+  values (NaN/inf, including JSON string `"nan"`) are treated as
+  low-confidence + high-risk → flagship.
+- **No redirect following**: the decision HTTP client refuses 30x redirects
+  (fail-open) so the API key can never be forwarded to another host.
+- **Same-provider only**: rewrites `request["model"]` and nothing else.
+  `base_url`/`api_key` come from the agent's client lifecycle
+  (`client_lifecycle.py`), so cross-provider routing is intentionally out of
+  scope. All route targets must exist on your current gateway.
+- **Auditable**: every decision appended to
+  `<HERMES_HOME>/logs/jev-router.jsonl`
+  (`tier, confidence, risk, latency, cost, original_model, routed_model, action`).
+- **Config without code**: `<HERMES_HOME>/jev/router.json` overrides routes,
+  thresholds, timeouts, and the enable switch.
+
+## Install
+
+Requires a Hermes build with the plugin middleware API
+(`ctx.register_middleware("llm_execution", fn)`).
+
+```bash
+# 1. copy the plugin folder into your Hermes plugins dir
+cp -r jev-router  <HERMES_HOME>/plugins/jev-router
+
+# 2. credentials — env var (preferred) or config file
+export OPENROUTER_API_KEY=sk-or-...
+#   or: <HERMES_HOME>/jev/config.json  ->  {"openrouter_api_key": "sk-or-..."}
+
+# 3. remap routes to models on YOUR gateway (check GET /models first!)
+cp router.example.json <HERMES_HOME>/jev/router.json
+# edit routes: simple/medium/hard -> your model names
+
+# 4. enable — plugins.enabled is an ALLOW-LIST: keep your existing entries!
+hermes config set plugins.enabled '["<your-existing-plugins>","jev-router"]'
+
+# 5. restart the gateway, send a trivial message ("hi"), then verify:
+tail -1 <HERMES_HOME>/logs/jev-router.jsonl
+# expect: "tier":"simple","action":"routed","routed_model":"<your cheap model>"
+```
+
+No key configured? The plugin logs `skip/no_key` and passes everything
+through — safe to install before you have credentials.
+
+## Pitfalls (learned the hard way)
+
+- `hermes plugins enable jev-router` can hang >90s on some Windows setups;
+  setting `plugins.enabled` via `hermes config set` is reliable. Remember it
+  **replaces** the whole allow-list.
+- Jev is a *decision* model, not a chat LLM. The body must be
+  `{model, state, questions}` with `choice`/`noul` question primitives, and
+  answers are read from `answers.tier.choice` / `answers.risky.noul`.
+  Posting chat-style `messages` fails.
+- Local usage tables (`state.db`) show the configured model even when
+  routing worked. Trust the wire `response.model` and the router log.
+- Route targets must be verified against your gateway's `/models` list —
+  a name that exists on OpenRouter may not exist on your provider.
+
+## Privacy
+
+By default the first 80 chars of the user message are logged
+(`prompt_head`) for debugging. Set `"log_prompt_head": false` in
+`router.json` to log decisions with no user content. No API key is ever
+logged or bundled.
+
+## Changelog
+
+### 1.2.0 (2026-12-07)
+Hardened after an adversarial code audit (Hunter → Skeptic → Referee, all
+findings reproduced against the real host middleware chain; 11/11 regression
+tests pass):
+- Downstream provider exceptions now propagate untouched instead of being
+  masked by a second `next_call` invocation (host retry classification kept).
+- NaN / `"nan"` confidence or risk values can no longer bypass the safety
+  gates; non-finite → keep flagship.
+- Retries of the first API call reuse one cached decision (no duplicate
+  Jev billing per turn).
+- Decision timeout is a total deadline (slow-drip responses fail open on
+  budget); response size capped at 1 MB.
+- HTTP redirects are refused (API key never forwarded cross-host).
+- `benchmark.py` tolerates non-numeric cost/latency rows.
+
+### 1.1.0
+Initial distributable package (plugin + example config + handoff + benchmark).
+
+## License
+
+MIT
