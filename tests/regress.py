@@ -57,10 +57,42 @@ def read_log():
     return [json.loads(l) for l in open(LOG, encoding="utf-8") if l.strip()]
 
 
+
 def clear_log():
     open(LOG, "w").close()
     with jev._decision_lock:
         jev._decision_cache.clear()
+
+
+def write_router(cfg):
+    path = jev.ROUTER_CONFIG
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False)
+    return path
+
+
+def remove_router():
+    try:
+        os.remove(jev.ROUTER_CONFIG)
+    except FileNotFoundError:
+        pass
+
+
+def enabled_direct_answer(**overrides):
+    cfg = {
+        "enabled": True,
+        "direct_answer": {
+            "enabled": True,
+            "question": "这条消息是否成立？",
+            "type": "noul",
+            "options": ["成立", "不成立"],
+            "min_confidence": 0.0,
+            "trigger_prefixes": ["/judge "],
+        },
+    }
+    cfg["direct_answer"].update(overrides)
+    write_router(cfg)
 
 
 def run_chain(request, terminal, **ctx):
@@ -291,6 +323,140 @@ seen = {}
 run_chain(req(), lambda p: seen.update(p) or "ok")
 check("baseline no-key pass-through", seen.get("model") == FLAGSHIP
       and read_log()[-1]["reason"] == "no_key")
+
+# ---- direct_answer: default OFF is behaviorally identical to v1.2.0 ----
+os.environ["OPENROUTER_API_KEY"] = "sk-or-test-placeholder"
+remove_router()
+clear_log()
+jev._decide = lambda cfg, key, prompt, questions=None: {
+    "answers": {"tier": {"choice": "simple", "confidence": 0.9},
+                "risky": {"noul": 0.1}}, "usage": {"cost": 0.00003}}
+calls = {"n": 0}
+seen = {}
+run_chain(req("/judge this must route, not intercept"),
+          lambda p: calls.update(n=calls["n"] + 1) or seen.update(p) or "ok")
+rows = read_log()
+check("direct_answer default off routes via tier",
+      calls["n"] == 1 and seen.get("model") == CHEAP
+      and rows[-1].get("event") == "decision"
+      and not any(r.get("event") == "direct_answer" for r in rows),
+      f"calls={calls['n']} model={seen.get('model')}")
+
+# ---- direct_answer: enabled + prefix hit -> synthetic response, no next_call ----
+enabled_direct_answer()
+clear_log()
+jev._decide = lambda cfg, key, prompt, questions=None: {
+    "answers": {"q": {"noul": 0.0, "confidence": 1.0}},
+    "usage": {"cost": 0.00003}, "model": "~typesafe/jev-latest"}
+calls = {"n": 0}
+resp = run_chain(req("/judge 今天是否适合加仓"),
+                  lambda p: calls.update(n=calls["n"] + 1) or "must-not-run")
+rows = read_log()
+ok_shape = (calls["n"] == 0 and hasattr(resp, "choices")
+            and isinstance(resp.choices, list) and len(resp.choices) == 1
+            and getattr(resp.choices[0], "finish_reason", None) == "stop"
+            and getattr(resp.choices[0].message, "content", None)
+            and getattr(resp, "model", None) == jev.DEFAULTS["decision_model"]
+            and rows[-1].get("event") == "direct_answer")
+check("direct_answer prefix hit returns synthetic response", ok_shape,
+      f"calls={calls['n']} model={getattr(resp,'model',None)} event={rows[-1].get('event') if rows else None}")
+check("direct_answer response embeds verdict",
+      "不成立" in getattr(resp.choices[0].message, "content", ""),
+      resp.choices[0].message.content[:80])
+
+# ---- direct_answer: enabled + prefix miss -> tier routing ----
+enabled_direct_answer()
+clear_log()
+jev._decide = lambda cfg, key, prompt, questions=None: {
+    "answers": {"tier": {"choice": "simple", "confidence": 0.9},
+                "risky": {"noul": 0.1}}, "usage": {"cost": 0.00003}}
+calls = {"n": 0}
+seen = {}
+run_chain(req("hi no prefix here"),
+          lambda p: calls.update(n=calls["n"] + 1) or seen.update(p) or "ok")
+rows = read_log()
+check("direct_answer prefix miss routes via tier",
+      calls["n"] == 1 and seen.get("model") == CHEAP
+      and rows[-1].get("event") == "decision"
+      and not any(r.get("event") == "direct_answer" for r in rows),
+      f"calls={calls['n']} model={seen.get('model')}")
+
+# ---- direct_answer: failures fail-open to the original chain (next_call once) ----
+enabled_direct_answer()
+clear_log()
+jev._decide = lambda cfg, key, prompt, questions=None: (_ for _ in ()).throw(TimeoutError("timed out"))
+calls = {"n": 0}
+run_chain(req("/judge x"), lambda p: calls.update(n=calls["n"] + 1) or "ok")
+rows = read_log()
+check("direct_answer timeout fail-open", calls["n"] == 1
+      and any(r.get("event") == "direct_answer_fail_open" for r in rows),
+      f"calls={calls['n']}")
+
+enabled_direct_answer()
+clear_log()
+jev._decide = lambda cfg, key, prompt, questions=None: {"answers": {}, "usage": {}}
+calls = {"n": 0}
+run_chain(req("/judge x"), lambda p: calls.update(n=calls["n"] + 1) or "ok")
+rows = read_log()
+check("direct_answer malformed answers fail-open", calls["n"] == 1
+      and any(r.get("event") == "direct_answer_fail_open" for r in rows),
+      f"calls={calls['n']}")
+
+enabled_direct_answer()
+clear_log()
+jev._decide = lambda cfg, key, prompt, questions=None: {
+    "answers": {"q": {"noul": float("nan")}}, "usage": {}}
+calls = {"n": 0}
+run_chain(req("/judge x"), lambda p: calls.update(n=calls["n"] + 1) or "ok")
+rows = read_log()
+check("direct_answer NaN probability fail-open", calls["n"] == 1
+      and any(r.get("event") == "direct_answer_fail_open" for r in rows),
+      f"calls={calls['n']}")
+
+# ---- direct_answer: empty trigger_prefixes never trip ----
+enabled_direct_answer(trigger_prefixes=[])
+clear_log()
+jev._decide = lambda cfg, key, prompt, questions=None: {
+    "answers": {"tier": {"choice": "simple", "confidence": 0.9},
+                "risky": {"noul": 0.1}}, "usage": {"cost": 0.00003}}
+calls = {"n": 0}
+seen = {}
+run_chain(req("/judge must not intercept"),
+          lambda p: calls.update(n=calls["n"] + 1) or seen.update(p) or "ok")
+rows = read_log()
+check("direct_answer empty prefixes never trigger",
+      calls["n"] == 1 and seen.get("model") == CHEAP
+      and not any(r.get("event") == "direct_answer" for r in rows),
+      f"calls={calls['n']} model={seen.get('model')}")
+remove_router()
+
+# ---- scripts/judge.py: syntax + normalize unit assertions ----
+import importlib.util
+judge_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "scripts", "judge.py")
+r = subprocess.run([sys.executable, "-m", "py_compile", judge_path],
+                   capture_output=True, text=True)
+check("scripts/judge.py compiles", r.returncode == 0,
+      f"exit={r.returncode} stderr={r.stderr.strip()[:120]}")
+judge_spec = importlib.util.spec_from_file_location("jev_judge_cli", judge_path)
+judge = importlib.util.module_from_spec(judge_spec)
+judge_spec.loader.exec_module(judge)
+n0 = judge.normalize("noul", {"noul": 0.0})
+check("judge normalize noul p=0.0 -> False",
+      n0["verdict"] is False and n0["probability"] == 0.0, repr(n0))
+nn = judge.normalize("noul", {"noul": None})
+check("judge normalize noul p=None survives",
+      nn["verdict"] is False and nn["probability"] is None, repr(nn))
+nc = judge.normalize("choice", {"probabilities": {}})
+check("judge normalize choice empty probabilities",
+      nc["choice"] is None and nc["probability"] is None and nc.get("probabilities") == {},
+      repr(nc))
+nc0 = judge.normalize("choice", {"choice": 0, "probabilities": {0: 0.9}})
+check("judge normalize choice best=0 kept",
+      nc0["choice"] == 0 and nc0["probability"] == 0.9, repr(nc0))
+ns = judge.normalize("score", {"score": 2})
+check("judge normalize score no legend",
+      ns["score"] == 2 and ns["label"] is None, repr(ns))
 
 print()
 failed = [n for n, ok, _ in RESULTS if not ok]
