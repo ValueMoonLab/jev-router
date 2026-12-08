@@ -1,4 +1,6 @@
-# jev-router
+# qora-Hermes-jev
+
+> Formerly `jev-router` (repo renamed 2026-12-08; the plugin ID and install path remain `jev-router`).
 
 **Jev decision-routing middleware for [Hermes Agent](https://github.com/NousResearch/hermes-agent).**
 
