@@ -47,11 +47,29 @@ import time
 import urllib.request
 from types import SimpleNamespace
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows has no fcntl
+    fcntl = None
+
+
+class PrecheckError(ValueError):
+    """Pre-send guardrail rejection. Subclasses ValueError so the existing
+    except-ValueError / except-Exception fail-open paths catch it with no
+    extra wiring; a rejected turn still completes on the original model."""
+
+
 HERMES_HOME = os.environ.get("HERMES_HOME") or os.path.join(
     os.path.expanduser("~"), ".hermes")
 JEV_CONFIG = os.path.join(HERMES_HOME, "jev", "config.json")
 ROUTER_CONFIG = os.path.join(HERMES_HOME, "jev", "router.json")
 LOG_PATH = os.path.join(HERMES_HOME, "logs", "jev-router.jsonl")
+SPEND_PATH = os.path.join(HERMES_HOME, "jev", "spend.json")
+MAX_REQUEST_BYTES = 512 * 1024
+# Sanity ceiling for the daily counter. A larger value can only be a typo or
+# hostile edit, so treat it as corrupt and reset (fail-open) instead of
+# permanently gating the feature.
+_MAX_SPEND_CALLS = 1_000_000_000
 
 DEFAULTS = {
     "enabled": True,
@@ -70,6 +88,9 @@ DEFAULTS = {
         "hard": "your-flagship-model",
     },
     "prompt_char_limit": 1500,
+    # 0 = unlimited (default, preserves current behavior); e.g. 2000 caps how
+    # many Jev decision CALLS may be dispatched per local day (host runs CST).
+    "daily_cap_calls": 0,
     # Privacy: prompt_head (first 80 chars of the user message) is logged for
     # debugging. Set false to log decisions without any user content.
     "log_prompt_head": True,
@@ -109,6 +130,9 @@ RISK_QUESTION = {
 
 _log_lock = threading.Lock()
 _decision_lock = threading.Lock()
+# Serializes the daily decision-call counter (spend.json), same pattern as
+# _decision_lock: the gate must stay correct under concurrent turns.
+_spend_lock = threading.Lock()
 # BH-004: the host increments api_call_count once per agent-loop iteration,
 # NOT per retry attempt, so retries of the first call would re-decide. Cache
 # the decision per (session, turn) so every retry reuses the same routing.
@@ -187,20 +211,162 @@ def _latest_user_text(messages) -> str:
     return ""
 
 
+def _precheck(state: str, questions: dict) -> str | None:
+    """Our own pre-send cost/latency/correctness guardrails, not a mirror of
+    API limits. The endpoint has empirically accepted 128 options, 16
+    questions and 200KB of state; we stay at or below those counts and add a
+    512KB serialized-body backstop. Any violation returns a short reason and
+    the caller fails open to the original model.
+    """
+    if not isinstance(state, str) or len(state) > 250_000:
+        return "state must be a str of at most 250000 chars"
+    if not isinstance(questions, dict) or not questions:
+        return "questions must be a non-empty dict"
+    if len(questions) > 16:
+        return "too many questions (max 16)"
+    for name, question in questions.items():
+        if not isinstance(question, dict):
+            return f"question {name!r} must be a dict"
+        qtype = question.get("type")
+        if qtype not in ("noul", "choice", "score"):
+            return f"question {name!r} has unknown type {qtype!r}"
+        instructions = question.get("instructions")
+        if not isinstance(instructions, str) or len(instructions) > 2000:
+            return f"question {name!r} instructions must be a str of at most 2000 chars"
+        if qtype == "noul" and "criteria" in question:
+            criteria = question.get("criteria")
+            if (not isinstance(criteria, dict)
+                    or set(criteria) != {"true", "false"}
+                    or not all(isinstance(v, str) for v in criteria.values())):
+                return f"question {name!r} noul criteria must map 'true'/'false' to strings"
+        elif qtype == "choice":
+            criteria = question.get("criteria")
+            if not isinstance(criteria, dict) or len(criteria) < 2 or len(criteria) > 64:
+                return f"question {name!r} criteria must be a dict with 2..64 entries"
+            if not all(isinstance(k, str) and isinstance(v, str)
+                       for k, v in criteria.items()):
+                return f"question {name!r} criteria keys and values must be strings"
+        elif qtype == "score":
+            criteria = question.get("criteria")
+            if (not isinstance(criteria, list) or len(criteria) < 2
+                    or len(criteria) > 64
+                    or not all(isinstance(v, str) for v in criteria)):
+                return f"question {name!r} score criteria must be a list of 2..64 strings"
+    return None
+
+
+def _spend_load(today: str) -> dict:
+    """Best-effort read of spend.json; corrupt/unreadable -> fresh zero state."""
+    try:
+        with open(SPEND_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        calls = data.get("calls")
+        if (isinstance(data, dict)
+                and isinstance(data.get("day"), str)
+                and isinstance(calls, int)
+                and not isinstance(calls, bool)
+                and 0 <= calls <= _MAX_SPEND_CALLS):
+            return data
+    except Exception:
+        pass
+    return {"day": today, "calls": 0}
+
+
+def _spend_save(state: dict) -> None:
+    """Atomic best-effort write; any file error is swallowed (never raises)."""
+    tmp_path = f"{SPEND_PATH}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        os.makedirs(os.path.dirname(SPEND_PATH), exist_ok=True)
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+        os.replace(tmp_path, SPEND_PATH)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def _budget_check_and_count(cfg: dict) -> str | None:
+    """Local-day decision-CALL counter; returns "budget_cap" when exhausted.
+
+    Counts decision CALLS (each ~$1.4e-5 worst case), not tokens. The counter
+    increments before the HTTP send, so a crashed-but-dispatched call still
+    counts (conservative). Resets by local date (time.strftime — the host runs
+    CST, no tz config needed). Any file error is swallowed so a broken
+    spend.json can never block a turn.
+    """
+    try:
+        cap = int(cfg.get("daily_cap_calls", 0))
+    except (TypeError, ValueError):
+        cap = 0
+    if cap <= 0:
+        return None
+    lock_fd = None
+    try:
+        if fcntl is not None:
+            os.makedirs(os.path.dirname(SPEND_PATH), exist_ok=True)
+            lock_fd = os.open(SPEND_PATH + ".lock",
+                              os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        with _spend_lock:
+            today = time.strftime("%Y-%m-%d")  # local date, host is CST
+            state = _spend_load(today)
+            if state.get("day") != today:
+                state = {"day": today, "calls": 0}
+            if state["calls"] >= cap:
+                _log({"event": "budget_cap", "calls": state["calls"], "cap": cap})
+                return "budget_cap"
+            state["calls"] += 1
+            _spend_save(state)
+        return None
+    except Exception:
+        return None
+    finally:
+        if lock_fd is not None:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+
 def _decide(cfg: dict, key: str, prompt: str, questions: dict | None = None) -> dict:
     """POST one Jev decision batch and return the raw JSON (fail-open on error).
 
     ``questions`` defaults to the tier+risk pair used by the router; the
     direct-answer intercept reuses the same safe HTTP facility with a single
     question dict ({"q": {...}}).
+
+    Pre-send guardrails run before any HTTP send and raise PrecheckError on
+    violation (caught by callers -> fail-open). The daily decision-call budget
+    gate also runs here; over cap -> PrecheckError("daily decision call cap
+    reached") and fail-open.
     """
     if questions is None:
         questions = {"tier": TIER_QUESTION, "risky": RISK_QUESTION}
+    state = "用户消息：\n" + prompt
+    reason = _precheck(state, questions)
+    if reason:
+        _log({"event": "precheck_reject", "reason": reason})
+        raise PrecheckError(reason)
     body = json.dumps({
         "model": cfg["decision_model"],
-        "state": "用户消息：\n" + prompt,
+        "state": state,
         "questions": questions,
     }).encode("utf-8")
+    if len(body) > MAX_REQUEST_BYTES:
+        reason = f"serialized decision body must be at most {MAX_REQUEST_BYTES} bytes"
+        _log({"event": "precheck_reject", "reason": reason})
+        raise PrecheckError(reason)
+    cap_hit = _budget_check_and_count(cfg)
+    if cap_hit:
+        # _budget_check_and_count already logged {"event": "budget_cap", ...}.
+        raise PrecheckError("daily decision call cap reached")
     req = urllib.request.Request(
         cfg["decision_url"], data=body,
         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},

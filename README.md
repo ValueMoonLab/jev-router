@@ -89,6 +89,34 @@ tail -1 <HERMES_HOME>/logs/jev-router.jsonl
 No key configured? The plugin logs `skip/no_key` and passes everything
 through — safe to install before you have credentials.
 
+## Config
+
+Defaults ship in `router.example.json`; override by editing
+`<HERMES_HOME>/jev/router.json`. The precheck bounds are our own
+cost/latency/correctness **guardrails, not API limits** — the API has been
+tested to accept 128 options / 16 questions / 200KB state as of 2026-12-08.
+
+| key | default | meaning |
+|---|---|---|
+| `enabled` | `true` | master switch; `false` = instant pass-through |
+| `routes` | placeholders | `simple/medium/hard` model names on your gateway |
+| `timeout_seconds` | `8` | total deadline for one Jev decision call |
+| `min_confidence` | `0.3` | below this confidence → keep flagship |
+| `max_risk_for_downgrade` | `0.5` | at/above this risk → keep flagship |
+| `prompt_char_limit` | `1500` | chars of user text sent to Jev for routing |
+| `daily_cap_calls` | `0` | max decision calls per local day; `0` = unlimited |
+| `direct_answer` | off | optional prefix-triggered judgment intercept |
+
+`daily_cap_calls` caps **decision calls** (not tokens) per local day — the
+host runs CST, no timezone config is needed. The counter lives in
+`<HERMES_HOME>/jev/spend.json`, resets when the local date changes, and any
+file error fails open (a turn is never blocked by a broken counter); corrupt,
+negative, or implausibly large counters reset to zero. The counter increments
+before the POST, so a call that dispatches and then fails (connect/HTTP error)
+still consumes quota. Routing decisions and direct-answer intercept calls
+draw from the same counter. The serialized decision body is capped at 512 KB
+regardless of the per-question bounds.
+
 ## Pitfalls (learned the hard way)
 
 - `hermes plugins enable jev-router` can hang >90s on some Windows setups;
@@ -195,8 +223,27 @@ logged or bundled.
 
 ## Changelog
 
-### 1.3.0
-Layered usage (接法B): optional direct-answer intercept + portable judge.py CLI.
+### 1.4.0 — pre-send guardrails + daily budget gate
+
+- Pre-send `_precheck` runs at the top of `_decide` and bounds `state`
+  (≤250000 chars), `questions` (≤16, typed `noul`/`choice`/`score`),
+  per-question `instructions` (≤2000 chars), `choice` criteria (dict of 2..64
+  string→string entries), and `score` criteria (list of 2..64 strings, since
+  Jev requires an array for score). A separate serialized-body cap (≤512 KB)
+  catches oversized criteria values. These are our own guardrails, not API
+  limits — the API has been tested to accept 128 options / 16 questions /
+  200KB state as of 2026-12-08. Violations log `precheck_reject` and fail
+  open.
+- New `daily_cap_calls` config (default `0` = unlimited) caps decision CALLS
+  per local day. The counter is written atomically to
+  `<HERMES_HOME>/jev/spend.json`, resets on day rollover, and any file error
+  fails open so a turn still completes on the original model. A cap of `0`
+  leaves spend.json untouched (identical side effects to v1.2.0). Both
+  routing and direct-answer intercept calls draw from the same counter, and
+  the increment happens before the HTTP send (conservative).
+
+### 1.3.0 — layered usage (接法B)
+Optional direct-answer intercept + portable judge.py CLI.
 - New `direct_answer` config (default `enabled: false`): an explicit
   `trigger_prefixes` match on the first call of a turn sends the question to
   Jev and returns a synthetic chat.completion (noul/choice/score) without a
