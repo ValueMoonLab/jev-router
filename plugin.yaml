@@ -1,5 +1,5 @@
 name: jev-router
-version: 1.4.0
+version: 1.4.1
 description: "Jev decision routing: before each turn's first main-model call, classify the request with OpenRouter ~typesafe/jev-latest (simple/medium/hard) and switch models within the same gateway. Fail-open on any decision failure/timeout. Decisions logged to logs/jev-router.jsonl."
 author: "ValueMoon"
 license: MIT

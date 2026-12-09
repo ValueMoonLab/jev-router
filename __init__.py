@@ -51,6 +51,10 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows has no fcntl
     fcntl = None
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX has no msvcrt
+    msvcrt = None
 
 
 class PrecheckError(ValueError):
@@ -171,14 +175,17 @@ def _load_router_cfg() -> dict:
 
 
 def _load_key() -> str | None:
-    key = os.environ.get("OPENROUTER_API_KEY")
-    if key:
-        return key
+    # Config file FIRST: it is the deployment's explicit credential choice.
+    # A stale OPENROUTER_API_KEY in the host environment/.env must not
+    # override it (observed: dead env key caused 401 fail-open on every turn).
     try:
         with open(JEV_CONFIG, "r", encoding="utf-8") as f:
-            return json.load(f).get("openrouter_api_key") or None
+            key = json.load(f).get("openrouter_api_key")
+        if key:
+            return key
     except Exception:
-        return None
+        pass
+    return os.environ.get("OPENROUTER_API_KEY") or None
 
 
 def _log(entry: dict) -> None:
@@ -304,11 +311,21 @@ def _budget_check_and_count(cfg: dict) -> str | None:
         return None
     lock_fd = None
     try:
-        if fcntl is not None:
+        if fcntl is not None or msvcrt is not None:
             os.makedirs(os.path.dirname(SPEND_PATH), exist_ok=True)
             lock_fd = os.open(SPEND_PATH + ".lock",
                               os.O_RDWR | os.O_CREAT, 0o600)
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if fcntl is not None:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            else:
+                # Windows: blocking exclusive lock on byte 0 (msvcrt).
+                # os.open lacks O_BINARY here; locking works on the raw fd.
+                while True:
+                    try:
+                        msvcrt.locking(lock_fd, msvcrt.LK_LOCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.01)
         with _spend_lock:
             today = time.strftime("%Y-%m-%d")  # local date, host is CST
             state = _spend_load(today)
@@ -327,6 +344,12 @@ def _budget_check_and_count(cfg: dict) -> str | None:
             if fcntl is not None:
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            elif msvcrt is not None:
+                try:
+                    os.lseek(lock_fd, 0, os.SEEK_SET)
+                    msvcrt.locking(lock_fd, msvcrt.LK_UNLCK, 1)
                 except OSError:
                     pass
             try:
@@ -439,6 +462,8 @@ def _finite_float(value, label: str = "value") -> float:
 
 def _direct_triggered(user_text: str, da_cfg: dict) -> bool:
     prefixes = da_cfg.get("trigger_prefixes") or []
+    if isinstance(prefixes, str):
+        prefixes = [prefixes]
     stripped = user_text.strip()
     return any(isinstance(prefix, str) and prefix != "" and stripped.startswith(prefix)
                for prefix in prefixes)
@@ -722,6 +747,8 @@ def middleware(*, request, next_call, original_request=None, model=None,
         reason = "routed"
         if tier not in cfg["routes"]:
             reason = f"unknown_tier:{tier}"
+        elif not isinstance(cfg["routes"].get(tier), str) or not str(cfg["routes"].get(tier)).strip():
+            reason = f"invalid_route_target:{tier}"
         elif risk >= float(cfg["max_risk_for_downgrade"]):
             reason = "high_risk_keep"
         elif conf < float(cfg["min_confidence"]):
